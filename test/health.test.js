@@ -119,6 +119,34 @@ test('AirVPN stale session for the same device is not listed as another session'
   assert.deepEqual(health.airVpnSessions.map(s => s.device_name), ['Raspberry Pi']);
 });
 
+test('AirVPN account card renders from the session when the server list has no match', async () => {
+  const airInstance = { ...instance, id: 'air-nomatch', airVpnApiKey: 'test-key' };
+  const fetchImpl = async url => {
+    if (url.startsWith('https://api6.ipify.org')) {
+      return { ok: true, json: async () => ({ ip: '2001:db8::1' }) };
+    }
+    if (url.includes('service=status')) {
+      return { ok: true, json: async () => ({ servers: [{ public_name: 'Athebyne', health: 'ok' }] }) };
+    }
+    if (url.includes('service=userinfo')) {
+      return {
+        ok: true,
+        json: async () => ({
+          sessions: [{ device_name: 'Raspberry Pi', server_name: 'Tarazed', server_country: 'Netherlands', server_location: 'Alblasserdam', exit_ip: '203.0.113.5' }],
+        }),
+      };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const service = createHealthService({ fetchGluetun: fakeGluetun().fetchGluetun, fetchImpl, now: () => 1000 });
+
+  const health = await service.getHealth(airInstance);
+  assert.equal(health.airVpnServer.ok, true);
+  assert.equal(health.airVpnServer.data.public_name, 'Tarazed');
+  assert.equal(health.airVpnServer.data.location, 'Alblasserdam');
+  assert.equal(health.airVpnSessions.length, 0);
+});
+
 test('AirVPN sessions are split into local and other by exit IP', async () => {
   const airInstance = { ...instance, id: 'air', airVpnApiKey: 'test-key' };
   const fetchImplFor = exitIp => async url => {

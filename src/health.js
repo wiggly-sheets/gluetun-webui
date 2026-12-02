@@ -213,6 +213,16 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
         if (found) { airVpnServer = found; break; }
       }
     }
+    // The status list can miss the connected server: it arrives only every 2 min, and a
+    // country/city server_selection has no public_name to match. Fall back to the session's
+    // own server fields so the account card still renders instead of disappearing.
+    if (!airVpnServer && localSession?.server_name) {
+      airVpnServer = {
+        public_name: localSession.server_name,
+        country_name: localSession.server_country,
+        location: localSession.server_location,
+      };
+    }
 
     const airVpnUserInfo = localSession
       ? { ok: true, data: { connection: localSession } }
