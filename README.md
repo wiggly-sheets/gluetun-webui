@@ -333,7 +333,7 @@ Each instance can have different authentication:
 | `PORT` | `3000` | Port the web UI listens on |
 | `DEFAULT_POLL_INTERVAL` | _(empty)_ | Default polling interval in milliseconds (e.g., 10000 for 10s). If set, used when no saved preference exists in localStorage. Must be one of: 0, 5000, 10000, 30000, 60000. |
 | `TRUST_PROXY` | `false` | Set to `true` if running behind a reverse proxy (nginx, Traefik, etc.) |
-| `ALLOWED_HOSTS` | _(defaults always allowed)_ | Extra comma-separated hosts for the Host header allowlist (DNS rebinding protection). `localhost`, `127.0.0.1` and `[::1]` are always allowed. Set it when accessing via LAN IP or a reverse-proxy domain, e.g. `ALLOWED_HOSTS=vpn.example.com`. |
+| `ALLOWED_HOSTS` | _(defaults always allowed)_ | Extra comma-separated hosts for the Host header allowlist (DNS rebinding protection). `localhost`, `127.0.0.1` and `[::1]` are always allowed. Set it when accessing via LAN IP or a reverse-proxy domain, e.g. `ALLOWED_HOSTS=vpn.example.com`. Use bare hostnames only — no scheme, no port, no path. A request whose `Host` is not allowlisted returns `{"ok":false,"error":"Forbidden"}`. |
 | `LATENCY_CHART` | `true` | Round-trip latency chart is shown by default. Set to `false` to disable it and its polling overhead. |
 | `LATENCY_CHART_RENDERER` | `svg` | Chart renderer: `svg` (bundled, no dependency) or `plotly` (loads the Plotly bundle from the image). |
 | `SPEEDTEST_ENABLED` | `false` | Enable the speed test card (requires Ookla CLI binary in image) |
@@ -395,6 +395,16 @@ gluetun-webui:
 ```
 
 This allows the app to correctly parse `X-Forwarded-For` and related headers for accurate rate limiting and IP detection. Set `ALLOWED_HOSTS` to the hostname browsers use, or every request is rejected by the Host allowlist. **Note:** Only enable `TRUST_PROXY` if you're actually behind a reverse proxy, as it trusts proxy headers from your reverse proxy.
+
+`ALLOWED_HOSTS` takes bare hostnames — no scheme, no port, no path. Comma-separate several entries. The port the browser uses is stripped before the check, so `https://vpn.example.com:443` in the address bar matches `ALLOWED_HOSTS=vpn.example.com`.
+
+| Address bar shows | `ALLOWED_HOSTS` value |
+| --- | --- |
+| `https://vpn.example.com` | `vpn.example.com` |
+| `http://192.168.1.50:3000` | `192.168.1.50` |
+| `http://nas.lan:3000`, `https://vpn.example.com` | `nas.lan,vpn.example.com` |
+
+If the allowlist rejects a request, the UI shows **`{"ok":false,"error":"Forbidden"}`** instead of the dashboard and the container log records no error. In that case, read the `Host` request header in the browser's network tab and add exactly that hostname. A reverse proxy that rewrites `Host` (nginx `proxy_pass` and Nginx Proxy Manager do not by default, but some proxy configs do) means the rewritten value is the one that must be allowlisted.
 
 ### Reverse-proxy authentication
 

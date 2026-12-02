@@ -39,7 +39,10 @@ services:
       # Latency chart renderer: 'svg' (default) or 'plotly'
       #- LATENCY_CHART_RENDERER=svg
       # --- Reverse proxy / remote access ---
-      #- ALLOWED_HOSTS=vpn.example.com
+      # Host header allowlist for DNS-rebinding protection. Bare hostnames only: no scheme,
+      # no port. Comma-separate multiple. Required for LAN IP or proxy domain access, otherwise
+      # every request returns {"ok":false,"error":"Forbidden"}.
+      #- ALLOWED_HOSTS=vpn.example.com,nas.lan,192.168.1.50
       # Set to 'true' if behind a reverse proxy (nginx, Traefik, etc.)
       #- TRUST_PROXY=true
     
