@@ -1,6 +1,6 @@
 {
   "name": "gluetun-webui",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Web UI for Gluetun health and monitoring",
   "license": "MIT",
   "main": "src/server.js",
@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "vitest run test/server.test.js && node --test test/speedtest.test.js test/health.test.js test/cache.test.js && node src/provider-integrations.test.js"
+    "test": "./scripts/changelog.sh check && vitest run test/server.test.js && node --test test/speedtest.test.js test/health.test.js test/cache.test.js && node src/provider-integrations.test.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
