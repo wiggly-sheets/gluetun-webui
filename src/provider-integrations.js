@@ -216,13 +216,10 @@ async function surfsharkLogin() {
 
 async function fetchSurfsharkSubscription(token) {
   const res = await guardedCall('surfshark', ' subscription fetch failed:', async () => {
-    // A token threaded from fetchServerList avoids a second cache read; only a
-    // caller without one falls back to the token cache.
-    let effectiveToken = token;
-    if (effectiveToken === undefined) effectiveToken = await tokenCache.get('surfshark', surfsharkLogin, SURFSHARK_TOKEN_TTL_MS);
-    if (!effectiveToken) return null; // negative-cached login failure
+    // Token is threaded from fetchServerList, so this never re-reads the token cache.
+    if (!token) return null; // negative-cached login failure
     const sub = await authFetch('https://api.surfshark.com/v1/payment/subscriptions/current', {
-      headers: { Authorization: `Bearer ${effectiveToken}`, Accept: 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
     });
     return sub.data;
   });
