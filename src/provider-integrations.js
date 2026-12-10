@@ -11,9 +11,10 @@
 // required credential env vars are unset — no card, no network call, no error spam.
 
 const crypto = require('crypto');
-const bcrypt = require('bcryptjs');
 const { getConfigValue } = require('./config');
 const { createCache } = require('./cache');
+const { timedFetch } = require('./timed-fetch');
+const { pgpClearSignedToBytes, protonHashPassword, protonGenerateProofs } = require('./proton-srp');
 
 const PROVIDER_TTL_MS = {
   nordvpn: 5 * 60 * 1000,    // load changes often
@@ -28,38 +29,40 @@ const PROVIDER_TTL_MS = {
 
 const DEFAULT_TIMEOUT_MS = 4000;
 
-// ponytail: global cache keyed by URL — server lists are public data shared by all instances
-const fetchJsonCache = createCache({ staleWhileRevalidate: true });
+// Server lists are public data shared by all instances. The key adds the headers because an
+// authenticated list must never be served from another token's entry.
+// maxEntries: authed keys carry a token fingerprint, so old tokens would accumulate.
+const fetchJsonCache = createCache({ staleWhileRevalidate: true, maxEntries: 50 });
 
-async function doFetch(url, ttlMs, timeoutMs, transform, text = false, headers = null) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: 'error',
-      ...(headers ? { headers } : {}),
-    });
-    if (!res.ok) {
-      const err = new Error(`HTTP ${res.status} for ${url}`);
-      err.status = res.status;
-      throw err;
-    }
-    const data = text ? await res.text() : await res.json();
-    return transform ? transform(data) : data;
-  } finally {
-    clearTimeout(timeoutId);
+// Expiry payloads are cached wrapped as { value, fetchedAt }. peekBounded unwraps the
+// value only while its age is at most twice the cache TTL, so a permanently failing
+// refresh cannot pin the last-known expiry on the card forever. Hide-by-null otherwise.
+function peekBounded(cache, key, ttlMs) {
+  const payload = cache.peek(key);
+  if (!payload || typeof payload.fetchedAt !== 'number') return null;
+  return Date.now() - payload.fetchedAt <= 2 * ttlMs ? payload.value : null;
+}
+
+async function fetchOne(url, { timeoutMs, transform, text, headers }) {
+  const res = await timedFetch(url, {
+    timeoutMs,
+    redirect: 'error',
+    ...(headers ? { headers } : {}),
+  });
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status} for ${url}`);
+    err.status = res.status;
+    throw err;
   }
+  const data = text ? await res.text() : await res.json();
+  return transform ? transform(data) : data;
 }
 
 async function fetchJson(url, { ttlMs, timeoutMs = DEFAULT_TIMEOUT_MS, transform = null, text = false, headers = null }) {
-  // Fresh hits are synchronous; stale hits return immediately while one background
-  // refresh runs; a failed first fetch is dropped so the next call retries.
-  return fetchJsonCache.get(
-    url,
-    () => doFetch(url, ttlMs, timeoutMs, transform, text, headers),
-    ttlMs
-  );
+  // Stale hits return immediately while one background refresh runs; a failed first
+  // fetch is dropped so the next call retries.
+  const key = headers ? `${url}\n${crypto.createHash('sha256').update(JSON.stringify(headers)).digest('hex')}` : url;
+  return fetchJsonCache.get(key, () => fetchOne(url, { timeoutMs, transform, text, headers }), ttlMs);
 }
 
 // Match the connected server against any of the candidate names across the given fields, case-insensitively
@@ -70,27 +73,22 @@ function matchBy(list, candidates, fields) {
 }
 
 // --- Mullvad account expiry (optional, requires MULLVAD_ACCOUNT_NUMBER) ---
-let mullvadAccountData = null;
-let mullvadAccountExpires = 0;
-let mullvadAccountRefreshing = false;
-
 const MULLVAD_ACCOUNT_TTL_MS = 60 * 60 * 1000;
 // Negative cache: after a failure (e.g. invalid account number) don't retry every poll
 const MULLVAD_ACCOUNT_FAIL_TTL_MS = 5 * 60 * 1000;
 
-// One AbortController + timeout per request (token POST and account GET each get their own)
-async function mullvadFetch(url, opts = {}) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
-  try {
-    return await fetch(url, { redirect: 'error', ...opts, signal: controller.signal });
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
+// Last known account data. buildCard reads it with peek(), so the card never waits.
+const mullvadAccountCache = createCache({
+  ttlMs: MULLVAD_ACCOUNT_TTL_MS,
+  now: Date.now,
+  staleWhileRevalidate: true,
+  negativeTtlMs: MULLVAD_ACCOUNT_FAIL_TTL_MS,
+  onError: err => console.error('[provider][mullvad] account fetch failed:', err.message),
+});
 
 async function mullvadFetchAccount(accountNumber) {
-  const tokenRes = await mullvadFetch('https://api.mullvad.net/auth/v1/token', {
+  const tokenRes = await timedFetch('https://api.mullvad.net/auth/v1/token', {
+    redirect: 'error',
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ account_number: accountNumber }),
@@ -100,7 +98,8 @@ async function mullvadFetchAccount(accountNumber) {
   const token = tokenData.access_token || tokenData.token;
   if (!token) throw new Error('no access_token in token response');
 
-  const acctRes = await mullvadFetch('https://api.mullvad.net/accounts/v1/accounts/me', {
+  const acctRes = await timedFetch('https://api.mullvad.net/accounts/v1/accounts/me', {
+    redirect: 'error',
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!acctRes.ok) throw new Error(`account HTTP ${acctRes.status}`);
@@ -108,28 +107,15 @@ async function mullvadFetchAccount(accountNumber) {
   return { expires: acct.expires || null };
 }
 
-// Fire-and-forget: never block the card on the account fetch. Return the cached entry
-// immediately (null on first call); the background fetch fills the cache for a later poll.
-function fetchMullvadAccount() {
+// Fire-and-forget from fetchServerList: never block the card on the account fetch. A failure
+// is negative-cached (retried after the fail TTL) and only logs; the expiry row is optional.
+function primeMullvadAccount() {
   const accountNumber = getConfigValue('MULLVAD_ACCOUNT_NUMBER');
-  if (!accountNumber) return null;
-  if (mullvadAccountExpires > Date.now()) return mullvadAccountData;  // fresh, or negative-cached failure
-  if (mullvadAccountRefreshing) return mullvadAccountData;            // in flight: return stale (or null)
-
-  mullvadAccountRefreshing = true;
-  mullvadFetchAccount(accountNumber)
-    .then(data => {
-      mullvadAccountData = data;
-      mullvadAccountExpires = Date.now() + MULLVAD_ACCOUNT_TTL_MS;
-    })
-    .catch(err => {
-      // The expiry row is optional — omit it rather than failing the card
-      console.error('[provider][mullvad] account fetch failed:', err.message);
-      mullvadAccountData = null;
-      mullvadAccountExpires = Date.now() + MULLVAD_ACCOUNT_FAIL_TTL_MS;
-    })
-    .finally(() => { mullvadAccountRefreshing = false; });
-  return mullvadAccountData;
+  if (!accountNumber) return;
+  // The cache onError owns failure logging; this catch only prevents an unhandled rejection.
+  mullvadAccountCache
+    .get('account', async () => ({ value: await mullvadFetchAccount(accountNumber), fetchedAt: Date.now() }))
+    .catch(() => {});
 }
 
 // Authenticated fetch with timeout; follows redirects (auth hosts shuffle between APIs).
@@ -137,20 +123,14 @@ function fetchMullvadAccount() {
 // loginCall tags login-HTTP failures with .fromLogin so the token cache isn't invalidated
 // on a bad password — a 401 from the login itself means credentials, not a stale token.
 async function authFetch(url, opts = {}) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), opts.timeoutMs || DEFAULT_TIMEOUT_MS);
-  try {
-    const { timeoutMs, ...fetchOpts } = opts;
-    const res = await fetch(url, { redirect: 'follow', ...fetchOpts, signal: controller.signal });
-    if (!res.ok) {
-      const err = new Error(`HTTP ${res.status} for ${url}`);
-      err.status = res.status;
-      throw err;
-    }
-    return { data: await res.json(), headers: res.headers };
-  } finally {
-    clearTimeout(timeoutId);
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOpts } = opts;
+  const res = await timedFetch(url, { timeoutMs, redirect: 'follow', ...fetchOpts });
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status} for ${url}`);
+    err.status = res.status;
+    throw err;
   }
+  return { data: await res.json(), headers: res.headers };
 }
 
 async function loginCall(url, opts) {
@@ -164,10 +144,21 @@ async function loginCall(url, opts) {
 
 // Auth token cache, one entry per provider. Tokens are credentials: never expose them in
 // cards or logs. A failing login is negative-cached and retried after the fail TTL.
-const tokenCache = createCache({ negativeTtlMs: 5 * 60 * 1000 });
+const tokenCache = createCache({
+  negativeTtlMs: 5 * 60 * 1000,
+});
 
-function cachedToken(key, ttlMs, loginFn) {
-  return tokenCache.get(key, loginFn, ttlMs);
+// One place owns a failed authenticated provider call: a 401 from an API call (not from the
+// login endpoint) means the cached token is stale, so evict it and re-login on the next poll.
+// Logs once and reports failure; a caller turns that into null (list) or a cache-retried throw.
+async function guardedCall(provider, label, fn) {
+  try {
+    return { ok: true, value: await fn() };
+  } catch (err) {
+    if (err.status === 401 && !err.fromLogin) tokenCache.delete(provider);
+    console.error(`[provider][${provider}]${label} ${err.message}`);
+    return { ok: false, value: null };
+  }
 }
 
 function cleanCard(card) {
@@ -199,7 +190,15 @@ const slimNordvpnServers = servers => servers.map(s => ({
 const SURFSHARK_TOKEN_TTL_MS = 30 * 60 * 1000;
 const SURFSHARK_SUB_TTL_MS = 12 * 60 * 60 * 1000;
 const SURFSHARK_SUB_FAIL_TTL_MS = 5 * 60 * 1000;
-let surfsharkSub = { data: null, expires: 0 };
+// Subscription row: 12h TTL, retried 5 min after a failure, stale served while refreshing.
+const surfsharkSubCache = createCache({
+  ttlMs: SURFSHARK_SUB_TTL_MS,
+  now: Date.now,
+  staleWhileRevalidate: true,
+  negativeTtlMs: SURFSHARK_SUB_FAIL_TTL_MS,
+  // Errors tagged .logged were already logged by guardedCall; log the rest exactly once here.
+  onError: err => { if (!err.logged) console.error('[provider][surfshark] subscription fetch failed:', err.message); },
+});
 
 async function surfsharkLogin() {
   const res = await loginCall('https://api.surfshark.com/v1/auth/login', {
@@ -215,31 +214,41 @@ async function surfsharkLogin() {
   return token;
 }
 
-// Fire-and-forget like mullvad's account fetch: never block the card. The expiry row
-// shows up on a later poll; a failure is negative-cached and retried after the fail TTL.
-function primeSurfsharkSubscription() {
-  if (surfsharkSub.expires > Date.now()) return;
-  surfsharkSub.expires = Date.now() + SURFSHARK_SUB_FAIL_TTL_MS; // in-flight guard
-  // cachedToken returns a bare token on a warm cache, a promise otherwise — wrap both
-  Promise.resolve(cachedToken('surfshark', SURFSHARK_TOKEN_TTL_MS, surfsharkLogin))
-    .then(token => {
-      if (!token) return null;
-      return authFetch('https://api.surfshark.com/v1/payment/subscriptions/current', {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      });
-    })
-    .then(res => {
-      if (res) surfsharkSub = { data: res.data, expires: Date.now() + SURFSHARK_SUB_TTL_MS };
-    })
-    .catch(err => {
-      if (err.status === 401 && !err.fromLogin) tokenCache.delete('surfshark'); // stale token: re-login next poll
-      console.error('[provider][surfshark] subscription fetch failed:', err.message);
-      surfsharkSub = { data: null, expires: Date.now() + SURFSHARK_SUB_FAIL_TTL_MS };
+async function fetchSurfsharkSubscription(token) {
+  const res = await guardedCall('surfshark', ' subscription fetch failed:', async () => {
+    // A token threaded from fetchServerList avoids a second cache read; only a
+    // caller without one falls back to the token cache.
+    let effectiveToken = token;
+    if (effectiveToken === undefined) effectiveToken = await tokenCache.get('surfshark', surfsharkLogin, SURFSHARK_TOKEN_TTL_MS);
+    if (!effectiveToken) return null; // negative-cached login failure
+    const sub = await authFetch('https://api.surfshark.com/v1/payment/subscriptions/current', {
+      headers: { Authorization: `Bearer ${effectiveToken}`, Accept: 'application/json' },
     });
+    return sub.data;
+  });
+  // Throw so the cache applies its negative TTL; a missing token is also retried, not pinned
+  // for the full subscription TTL. A guardedCall failure was already logged there, so tag the
+  // thrown error to keep the cache onError from logging a second generic line.
+  if (!res.ok) {
+    const err = new Error('surfshark subscription unavailable');
+    err.logged = true;
+    throw err;
+  }
+  if (!res.value) throw new Error('surfshark subscription unavailable');
+  return res.value;
+}
+
+// Fire-and-forget like mullvad's account fetch: never block the card. The expiry row shows
+// up on a later poll; a failure is negative-cached and retried after the fail TTL.
+function primeSurfsharkSubscription(token) {
+  surfsharkSubCache
+    .get('current', async () => ({ value: await fetchSurfsharkSubscription(token), fetchedAt: Date.now() }))
+    .catch(() => {});
 }
 
 function surfsharkExpiryRow() {
-  const expiry = surfsharkSub.data?.expiresAt || surfsharkSub.data?.expires_on;
+  const sub = peekBounded(surfsharkSubCache, 'current', SURFSHARK_SUB_TTL_MS);
+  const expiry = sub?.expiresAt || sub?.expires_on;
   if (!expiry) return [];
   let date;
   if (/^\d+$/.test(String(expiry))) {
@@ -261,13 +270,7 @@ function surfsharkExpiryRow() {
 //  2. POST /auth/v4/info {Username, Intent: "Proton"} with Bearer + x-pm-uid ->
 //     {Code:1000, Modulus (PGP clearsigned), Salt (base64, 10 bytes), ServerEphemeral (base64),
 //     SRPSession (hex), Version:4}.
-//  3. SRP proofs (math from ProtonMail/go-srp, used by gluetun, and @protontech/crypto — the
-//     web client's own implementation; bcryptjs is the exact library @protontech/crypto uses):
-//       x = expandHash(bcrypt(password, "$2y$10$" + dotSlashB64(salt || "proton")) || N)
-//       A = g^a mod N,  k = expandHash(LE(2) || N) mod N,  u = expandHash(A || B) as LE int
-//       S = (B - k*g^x)^(u*x + a) mod N
-//       M1 = expandHash(A || B || S),  M2 = expandHash(A || M1 || S)
-//     All wire numbers are 256-byte little-endian. expandHash = SHA512(x||0)||SHA512(x||1)||SHA512(x||2)||SHA512(x||3).
+//  3. SRP proofs (crypto and math notes: ./proton-srp).
 //  4. POST /auth/v4 {Username, ClientEphemeral: b64(A), ClientProof: b64(M1), SRPSession} ->
 //     {Code:1000, AccessToken, UID, ServerProof}. 2FA accounts set TwoFactor / 2FA.Enabled
 //     (or return Code 8003) and are NOT supported — no TOTP.
@@ -280,95 +283,6 @@ const PROTON_HEADERS = {
   'x-pm-apiversion': '4',
   Accept: 'application/vnd.protonmail.v1+json',
 };
-
-const SRP_BYTES = 256; // 2048-bit modulus
-
-function bigIntFromLE(bytes) {
-  let n = 0n;
-  for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
-  return n;
-}
-
-function bigIntToLE(num, byteLength) {
-  const out = Buffer.alloc(byteLength);
-  for (let i = 0; i < byteLength; i++) { out[i] = Number(num & 0xffn); num >>= 8n; }
-  return out;
-}
-
-function expandHash(data) {
-  const parts = [];
-  for (let i = 0; i < 4; i++) {
-    parts.push(crypto.createHash('sha512').update(Buffer.concat([data, Buffer.from([i])])).digest());
-  }
-  return Buffer.concat(parts);
-}
-
-function modExp(base, exponent, modulus) {
-  let result = 1n;
-  base %= modulus;
-  while (exponent > 0n) {
-    if (exponent & 1n) result = (result * base) % modulus;
-    base = (base * base) % modulus;
-    exponent >>= 1n;
-  }
-  return result;
-}
-
-function mod(a, m) { const r = a % m; return r < 0n ? r + m : r; }
-
-// Strip PGP clearsign armor + signature. The OpenPGP signature check (done by Proton's own
-// clients) is skipped: the modulus arrives over TLS from api.protonvpn.ch — the same trust
-// domain that supplies the SRP session. Reimplementing OpenPGP verification would need a
-// dependency; TLS already binds the response to the host.
-function pgpClearSignedToBytes(signed) {
-  const match = String(signed).match(
-    /-----BEGIN PGP SIGNED MESSAGE-----\r?\n(?:[^\r\n]*\r?\n)*\r?\n([\s\S]*?)\r?\n-----BEGIN PGP SIGNATURE-----/
-  );
-  if (!match) throw new Error('malformed PGP clearsigned modulus');
-  return Buffer.from(match[1].replace(/\s/g, ''), 'base64');
-}
-
-// Proton v3/v4 password digest. The API Salt (10 bytes) + "proton" form the 16-byte bcrypt
-// salt, dot-slash encoded (the standard bcrypt base64 alphabet) under a $2y$10$ prefix.
-function protonHashPassword(password, version, saltB64, modulus) {
-  if (version !== 3 && version !== 4) throw new Error(`unsupported Proton auth version ${version} (expected 3 or 4)`);
-  const salt = Buffer.from(saltB64, 'base64');
-  const bcryptSalt = bcrypt.encodeBase64(new Uint8Array(Buffer.concat([salt, Buffer.from('proton')])), 16);
-  const crypted = bcrypt.hashSync(password, `$2y$10$${bcryptSalt}`);
-  return expandHash(Buffer.concat([Buffer.from(crypted, 'latin1'), modulus])); // x
-}
-
-// Client-side SRP proofs; returns A (clientEphemeral), M1 (clientProof), M2 (expectedServerProof),
-// all 256-byte little-endian.
-function protonGenerateProofs(modulus, xBytes, serverEphemeralBytes) {
-  if (modulus.length !== SRP_BYTES || serverEphemeralBytes.length !== SRP_BYTES) {
-    throw new Error(`unexpected SRP parameter size (modulus ${modulus.length}, ephemeral ${serverEphemeralBytes.length})`);
-  }
-  const N = bigIntFromLE(modulus);
-  const g = 2n;
-  const B = bigIntFromLE(serverEphemeralBytes);
-  // go-srp checkParams: B = 0 or B = N yields S = 0 — reject both (malicious/glitched server)
-  if (B === 0n || B % N === 0n) throw new Error('invalid server ephemeral');
-
-  const k = bigIntFromLE(expandHash(Buffer.concat([bigIntToLE(g, SRP_BYTES), modulus]))) % N;
-  const x = bigIntFromLE(xBytes);
-  const Nminus1 = N - 1n;
-
-  let a, A, u;
-  do {
-    a = bigIntFromLE(crypto.randomBytes(SRP_BYTES));
-    A = modExp(g, a, N);
-    u = bigIntFromLE(expandHash(Buffer.concat([bigIntToLE(A, SRP_BYTES), serverEphemeralBytes])));
-  } while (A === 0n || u === 0n);
-
-  const kgx = mod(k * modExp(g, x, N), N);
-  const S = modExp(mod(B - kgx, N), mod(u * x + a, Nminus1), N);
-  const aBytes = bigIntToLE(A, SRP_BYTES);
-  const sBytes = bigIntToLE(S, SRP_BYTES);
-  const M1 = expandHash(Buffer.concat([aBytes, serverEphemeralBytes, sBytes]));
-  const M2 = expandHash(Buffer.concat([aBytes, M1, sBytes]));
-  return { clientEphemeral: aBytes, clientProof: M1, expectedServerProof: M2 };
-}
 
 async function protonLogin() {
   const username = getConfigValue('PROTONVPN_USER');
@@ -458,6 +372,7 @@ const providerIntegrations = {
 
   mullvad: {
     async fetchServerList() {
+      primeMullvadAccount(); // non-blocking: the expiry row appears on a later poll
       const data = await fetchJson('https://api.mullvad.net/app/v1/relays', { ttlMs: PROVIDER_TTL_MS.mullvad });
       const locations = data.locations || {};
       const seen = new Set();
@@ -480,8 +395,9 @@ const providerIntegrations = {
     buildCard(list, matched) {
       if (!matched) return null;
       const extra = [{ label: 'Owned', value: matched.owned ? 'Yes' : 'No' }];
-      // Non-blocking: returns cached account data or null; the expiry row shows up on a later poll
-      const account = fetchMullvadAccount();
+      // Synchronous last-known value, hidden once older than twice the account TTL;
+      // fetchServerList primes the cache, so this never waits.
+      const account = peekBounded(mullvadAccountCache, 'account', MULLVAD_ACCOUNT_TTL_MS);
       if (account?.expires) {
         extra.push({ label: 'Account expires', value: String(account.expires).slice(0, 10) });
       }
@@ -614,12 +530,11 @@ const providerIntegrations = {
     async fetchServerList() {
       // Opt-in: no credentials -> no card, no network call, no errors
       if (!(getConfigValue('SURFSHARK_USER') && getConfigValue('SURFSHARK_PASSWORD'))) return null;
-      try {
-        const token = await cachedToken('surfshark', SURFSHARK_TOKEN_TTL_MS, surfsharkLogin);
+      const res = await guardedCall('surfshark', '', async () => {
+        const token = await tokenCache.get('surfshark', surfsharkLogin, SURFSHARK_TOKEN_TTL_MS);
         if (!token) return null; // negative-cached login failure
-        primeSurfsharkSubscription(); // non-blocking: expiry row appears on a later poll
-        // return await (not return): a bare `return promise` bypasses this catch on rejection
-        return await fetchJson('https://api.surfshark.com/v4/server/clusters/generic', {
+        primeSurfsharkSubscription(token); // non-blocking: expiry row appears on a later poll
+        return fetchJson('https://api.surfshark.com/v4/server/clusters/generic', {
           ttlMs: PROVIDER_TTL_MS.surfshark,
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
           transform: data => (Array.isArray(data) ? data : []).map(s => ({
@@ -630,11 +545,8 @@ const providerIntegrations = {
             load: typeof s.load === 'number' ? s.load : undefined,
           })),
         });
-      } catch (err) {
-        if (err.status === 401 && !err.fromLogin) tokenCache.delete('surfshark'); // stale token: re-login next poll
-        console.error('[provider][surfshark]', err.message);
-        return null;
-      }
+      });
+      return res.ok ? res.value : null;
     },
     matchServer(list, candidates) {
       return matchBy(list, candidates, ['hostname', 'city']);
@@ -654,11 +566,10 @@ const providerIntegrations = {
   protonvpn: {
     async fetchServerList() {
       if (!(getConfigValue('PROTONVPN_USER') && getConfigValue('PROTONVPN_PASSWORD'))) return null;
-      try {
-        const auth = await cachedToken('protonvpn', PROTON_TOKEN_TTL_MS, protonLogin);
+      const res = await guardedCall('protonvpn', '', async () => {
+        const auth = await tokenCache.get('protonvpn', protonLogin, PROTON_TOKEN_TTL_MS);
         if (!auth) return null; // negative-cached login failure
-        // return await (not return): a bare `return promise` bypasses this catch on rejection
-        return await fetchJson(`${PROTON_API}/vpn/v2/logicals`, {
+        return fetchJson(`${PROTON_API}/vpn/v2/logicals`, {
           ttlMs: PROVIDER_TTL_MS.protonvpn,
           headers: {
             ...PROTON_HEADERS,
@@ -674,11 +585,8 @@ const providerIntegrations = {
             load: typeof s.Load === 'number' ? s.Load : undefined,
           })),
         });
-      } catch (err) {
-        if (err.status === 401 && !err.fromLogin) tokenCache.delete('protonvpn'); // revoked/expired token: re-login next poll
-        console.error('[provider][protonvpn]', err.message);
-        return null;
-      }
+      });
+      return res.ok ? res.value : null;
     },
     matchServer(list, candidates) {
       return matchBy(list, candidates, ['name', 'hostname']);
@@ -698,17 +606,4 @@ const providerIntegrations = {
 // Gluetun reports PIA as "private internet access"; adapter keys use short names.
 providerIntegrations['private internet access'] = providerIntegrations.pia;
 
-module.exports = {
-  providerIntegrations,
-  // Exposed so the SRP math can be exercised offline (no real Proton credentials to verify
-  // against the live server). Not used by the app.
-  __test: {
-    bigIntFromLE,
-    bigIntToLE,
-    expandHash,
-    modExp,
-    pgpClearSignedToBytes,
-    protonHashPassword,
-    protonGenerateProofs,
-  },
-};
+module.exports = { providerIntegrations };

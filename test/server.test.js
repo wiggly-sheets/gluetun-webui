@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { sanitizeVpnSettings } from '../src/health.js';
+import { execFileSync } from 'node:child_process';
+import { redactUrl } from '../src/settings.js';
 
 // Keep tests independent of the developer's shell environment.
 for (const key of [
@@ -16,13 +19,11 @@ process.env.GLUETUN_1_URL = 'http://127.0.0.1:1';
 process.env.GLUETUN_1_NAME = 'Test Instance';
 
 let app;
-let sanitizeVpnSettings;
 const realFetch = globalThis.fetch;
 
 beforeAll(async () => {
   const mod = await import('../src/server.js');
   app = mod.app;
-  sanitizeVpnSettings = mod.sanitizeVpnSettings;
   // Health polls refresh the public IPv6 address in the background. Keep the suite offline
   // by answering only that request; all other fetches stay real.
   globalThis.fetch = (url, opts) => String(url).startsWith('https://api6.ipify.org')
@@ -169,6 +170,25 @@ describe('Host header validation (DNS rebinding)', () => {
   it('allows localhost Host', async () => {
     const res = await request(app).get('/api/instances').set('Host', 'localhost:3000');
     expect(res.status).toBe(200);
+  });
+});
+
+describe('redactUrl', () => {
+  it('strips userinfo, path, and query', () => {
+    expect(redactUrl('http://user:s3cr3t-value@example.com:8000/path?x=1')).toBe('http://example.com:8000');
+    expect(redactUrl('not a url')).toBe('[invalid url]');
+  });
+
+  it('startup errors use the redacted form, never the raw URL', () => {
+    // Config values are cached per process, so exercise the throw in a fresh
+    // subprocess whose GLUETUN_1_URL is the invalid, credential-bearing URL.
+    const script = "try{require(require('path').join(process.cwd(),'src/settings.js')).loadSettings()}catch(e){console.log(e.message);process.exit(0)}process.exit(3)";
+    const out = execFileSync(process.execPath, ['-e', script], {
+      encoding: 'utf8',
+      env: { ...process.env, GLUETUN_1_URL: 'http://user:s3cr3t-value@host.invalid:99999' },
+    }).trim();
+    expect(out).toBe('[startup] Invalid GLUETUN_1_URL: [invalid url]');
+    expect(out).not.toContain('s3cr3t-value');
   });
 });
 

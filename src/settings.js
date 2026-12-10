@@ -2,6 +2,12 @@ const { getConfigValue } = require('./config');
 
 const MAX_INSTANCES = 20;
 
+// URL without userinfo/path/query, for startup errors and logs: a configured URL may
+// embed a password that must never reach an error message or log line.
+function redactUrl(u) {
+  try { const x = new URL(u); return `${x.protocol}//${x.host}`; } catch (_) { return '[invalid url]'; }
+}
+
 function buildInstance({ id, name, url, apiKey, user, password, ipDisplayMode, airVpnApiKey, forwardedPort }) {
   return {
     id,
@@ -27,8 +33,7 @@ function parseInstances() {
     try {
       new URL(url);
     } catch (_) {
-      console.error(`[startup] Invalid GLUETUN_${i}_URL: ${url}`);
-      process.exit(1);
+      throw new Error(`[startup] Invalid GLUETUN_${i}_URL: ${redactUrl(url)}`);
     }
     list.push(buildInstance({
       id: String(i),
@@ -49,8 +54,7 @@ function parseInstances() {
     try {
       new URL(legacyUrl);
     } catch (_) {
-      console.error(`[startup] Invalid GLUETUN_CONTROL_URL: ${legacyUrl}`);
-      process.exit(1);
+      throw new Error(`[startup] Invalid GLUETUN_CONTROL_URL: ${redactUrl(legacyUrl)}`);
     }
     list.push(buildInstance({
       id: '1',
@@ -71,8 +75,7 @@ function loadAuth() {
   const user = getConfigValue('WEBUI_USER', 'webui_user');
   const password = getConfigValue('WEBUI_PASSWORD', 'webui_password');
   if (Boolean(user) !== Boolean(password)) {
-    console.error('[startup] Misconfiguration: WEBUI_USER and WEBUI_PASSWORD must be set together to enable authentication');
-    process.exit(1);
+    throw new Error('[startup] Misconfiguration: WEBUI_USER and WEBUI_PASSWORD must be set together to enable authentication');
   }
   return { user, password, enabled: Boolean(user && password) };
 }
@@ -81,4 +84,4 @@ function loadSettings() {
   return { instances: parseInstances(), auth: loadAuth() };
 }
 
-module.exports = { loadSettings, parseInstances };
+module.exports = { loadSettings, redactUrl };

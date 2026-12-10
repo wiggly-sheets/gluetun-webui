@@ -1,9 +1,12 @@
+const crypto = require('crypto');
 const { providerIntegrations } = require('./provider-integrations');
 const { createCache } = require('./cache');
+const { timedFetch } = require('./timed-fetch');
 
 const HEALTH_COALESCE_MS = 2000;
 const IPV6_CACHE_TTL_MS = 5 * 60 * 1000;
 const IPV6_STALE_MS = 15 * 60 * 1000;
+const IPV6_CACHE_KEY = 'public-ipv6';
 
 // --- Helper: strip VPN credentials from settings before sending to the browser ---
 // Gluetun's /v1/vpn/settings includes private keys, pre-shared keys and OpenVPN
@@ -52,27 +55,28 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
   const instanceProviderCache = new Map();
   const healthCache = new Map();
   const healthGeneration = new Map();
-  let ipv6Cache = { value: null, fetchedAt: 0, retryAt: 0 };
-  let ipv6InFlight = null;
+  // Public IPv6 payload is shared by all instances; stale entries are served while a refresh runs.
+  const ipv6Cache = createCache({
+    ttlMs: IPV6_CACHE_TTL_MS,
+    staleWhileRevalidate: true,
+    negativeTtlMs: IPV6_CACHE_TTL_MS,
+    now,
+  });
 
   async function airVpnFetch(apiKey, service) {
-    // status needs no API key — cache once for all instances instead of once per apiKey
-    const cacheKey = service === 'status' ? `public:${service}` : `${apiKey || 'public'}:${service}`;
+    // status needs no API key — cache once for all instances instead of once per apiKey.
+    // Other services are per-apiKey; hash the key so the raw secret never sits in cache key material.
+    const cacheKey = service === 'status' ? `public:${service}` : `${apiKey ? crypto.createHash('sha256').update(String(apiKey)).digest('hex') : 'public'}:${service}`;
     return airVpnCache.get(cacheKey, async () => {
       const params = new URLSearchParams({ service, format: 'json' });
       if (apiKey) params.set('key', apiKey);
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-      try {
-        const res = await fetchImpl(`https://airvpn.org/api/?${params}`, {
-          signal: controller.signal,
-          redirect: 'error',
-        });
-        if (!res.ok) throw new Error(`AirVPN returned ${res.status}`);
-        return res.json();
-      } finally {
-        clearTimeout(timeoutId);
-      }
+      const res = await timedFetch(`https://airvpn.org/api/?${params}`, {
+        timeoutMs: 4000,
+        redirect: 'error',
+        fetchImpl,
+      });
+      if (!res.ok) throw new Error(`AirVPN returned ${res.status}`);
+      return res.json();
     });
   }
 
@@ -80,33 +84,32 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
   // NOTE: detected from the webui container's egress, not Gluetun's tunnel.
   // Route the webui through Gluetun (network_mode: service:gluetun) for the
   // VPN exit IPv6; otherwise this is the host's own IPv6 (or none).
+  async function fetchIpv6Payload() {
+    const res = await timedFetch('https://api6.ipify.org?format=json', {
+      timeoutMs: 5000,
+      redirect: 'error',
+      fetchImpl,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return { ipv6: data.ip && data.ip.includes(':') ? data.ip : null, fetchedAt: now() };
+  }
+
+  function peekStaleIpv6() {
+    const payload = ipv6Cache.peek(IPV6_CACHE_KEY);
+    return payload?.ipv6 && now() - payload.fetchedAt <= IPV6_STALE_MS ? payload : null;
+  }
+
   async function fetchPublicIpv6() {
-    if (now() < ipv6Cache.retryAt) return ipv6Cache.value;
-    if (ipv6InFlight) return ipv6InFlight;
-    ipv6InFlight = (async () => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
-      try {
-        const res = await fetchImpl('https://api6.ipify.org?format=json', {
-          signal: controller.signal,
-          redirect: 'error',
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const value = data.ip && data.ip.includes(':') ? { ipv6: data.ip } : null;
-        ipv6Cache = { value, fetchedAt: now(), retryAt: now() + IPV6_CACHE_TTL_MS };
-        return value;
-      } catch (_) {
-        // Keep the last value but stop refreshing its timestamp: after IPV6_STALE_MS
-        // the health poll hides it. Retry on the cache TTL, not on every poll.
-        ipv6Cache = { value: ipv6Cache.value, fetchedAt: ipv6Cache.fetchedAt, retryAt: now() + IPV6_CACHE_TTL_MS };
-        return null;
-      } finally {
-        clearTimeout(timeoutId);
-        ipv6InFlight = null;
-      }
-    })();
-    return ipv6InFlight;
+    try {
+      await ipv6Cache.get(IPV6_CACHE_KEY, fetchIpv6Payload);
+    } catch (_) {
+      // Fall through to the last known value below; a failed lookup never rejects.
+    }
+    // Keep the last value but stop refreshing its timestamp: after IPV6_STALE_MS
+    // the health poll hides it. Retry on the cache TTL, not on every poll.
+    const payload = peekStaleIpv6();
+    return payload ? { ipv6: payload.ipv6 } : null;
   }
 
   // --- Aggregate health for one instance ---
@@ -114,55 +117,48 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
     const hasAirVpn = Boolean(instance.airVpnApiKey);
     // Start IPv6 in the background immediately; the cached value is read after the batch.
     fetchPublicIpv6();
-    // Gluetun checks and AirVPN run in parallel; the provider list waits for vpnSettings
-    // so the learned provider can be used on the same poll.
-    const checks = [
-      ['upstream', fetchGluetun(instance, '/v1/vpn/status')],
-      ['upstream', fetchGluetun(instance, '/v1/publicip/ip')],
-      ['upstream', fetchGluetun(instance, '/v1/portforward')],
-      ['upstream', fetchGluetun(instance, '/v1/dns/status')],
-      ['upstream', fetchGluetun(instance, '/v1/vpn/settings')],
-      ['airvpn', hasAirVpn ? airVpnFetch(instance.airVpnApiKey, 'status') : Promise.resolve(null)],
-      ['airvpn', hasAirVpn ? airVpnFetch(instance.airVpnApiKey, 'userinfo') : Promise.resolve(null)],
-    ];
-    const connectedPromise = Promise.allSettled(checks.map(([, promise]) => promise));
 
-    // Learn the provider as soon as vpnSettings settles, then start the provider list
-    // fetch while the remaining Gluetun checks finish instead of waiting for the whole batch.
-    const vpnSettingsEarly = await checks[4][1].then(
-      data => ({ ok: true, data }),
-      () => ({ ok: false, error: 'Upstream error' })
-    );
-    if (vpnSettingsEarly.ok && vpnSettingsEarly.data?.provider?.name) {
-      instanceProviderCache.set(instance.id, String(vpnSettingsEarly.data.provider.name).toLowerCase());
-    }
-    const earlyAdapter = providerIntegrations[instanceProviderCache.get(instance.id)] || null;
-    const earlyProviderList = earlyAdapter
-      ? earlyAdapter.fetchServerList().then(
-          data => ({ ok: true, data }),
-          () => ({ ok: false, error: 'Upstream error' })
-        )
-      : null;
+    // One settle rule for every upstream call: an ok/data envelope, one log line, no rejection
+    // that can abort the batch.
+    const settle = (tag, promise) =>
+      promise.then(
+        data => ({ ok: true, data }),
+        err => {
+          console.error(`[${tag}][${instance.id}]`, err?.message);
+          return { ok: false, error: 'Upstream error' };
+        }
+      );
 
-    const connected = await connectedPromise;
-    connected.forEach((r, i) => {
-      if (r.status === 'rejected') console.error(`[${checks[i][0]}][${instance.id}]`, r.reason?.message);
+    // All Gluetun checks and AirVPN start together.
+    const vpnStatusInflight = settle('upstream', fetchGluetun(instance, '/v1/vpn/status'));
+    const publicIpInflight = settle('upstream', fetchGluetun(instance, '/v1/publicip/ip'));
+    const portForwardedInflight = settle('upstream', fetchGluetun(instance, '/v1/portforward'));
+    const dnsStatusInflight = settle('upstream', fetchGluetun(instance, '/v1/dns/status'));
+    const vpnSettingsInflight = settle('upstream', fetchGluetun(instance, '/v1/vpn/settings'));
+    const airVpnStatusInflight = settle('airvpn', hasAirVpn ? airVpnFetch(instance.airVpnApiKey, 'status') : Promise.resolve(null));
+    const airVpnUserinfoInflight = settle('airvpn', hasAirVpn ? airVpnFetch(instance.airVpnApiKey, 'userinfo') : Promise.resolve(null));
+
+    // Learn the provider the moment vpnSettings settles, then start the provider list fetch
+    // while the remaining Gluetun checks finish, so both overlap in one batch.
+    const providerListInflight = vpnSettingsInflight.then(settings => {
+      if (settings.ok && settings.data?.provider?.name) {
+        instanceProviderCache.set(instance.id, String(settings.data.provider.name).toLowerCase());
+      }
+      const adapter = providerIntegrations[instanceProviderCache.get(instance.id)] || null;
+      if (!adapter) return { ok: false, error: 'No provider', adapter: null };
+      return settle('provider', adapter.fetchServerList()).then(result => ({ ...result, adapter }));
     });
-    const [vpnStatus, publicIp, portForwarded, dnsStatus, vpnSettings, airVpnStatus, airVpnUserinfo] = connected.map(r =>
-      r.status === 'fulfilled' ? { ok: true, data: r.value } : { ok: false, error: 'Upstream error' }
-    );
+
+    const [
+      vpnStatus, publicIp, portForwarded, dnsStatus, vpnSettings,
+      airVpnStatus, airVpnUserinfo, providerList,
+    ] = await Promise.all([
+      vpnStatusInflight, publicIpInflight, portForwardedInflight, dnsStatusInflight, vpnSettingsInflight,
+      airVpnStatusInflight, airVpnUserinfoInflight, providerListInflight,
+    ]);
     const allFailed = [vpnStatus, publicIp, portForwarded, dnsStatus, vpnSettings].every(r => !r.ok);
 
-    const adapter = providerIntegrations[instanceProviderCache.get(instance.id)] || null;
-    const providerList = adapter
-      ? await (adapter === earlyAdapter && earlyProviderList
-          ? earlyProviderList
-          : adapter.fetchServerList().then(
-              data => ({ ok: true, data }),
-              () => ({ ok: false, error: 'Upstream error' })
-            ))
-      : { ok: false, error: 'No provider' };
-    if (adapter && !providerList.ok) console.error(`[provider][${instance.id}] upstream fetch failed`);
+    const adapter = providerList.adapter || null;
 
     // Merge env var forwarded port when Gluetun returns 0 (AirVPN doesn't write to status file)
     const envPort = Number(instance.forwardedPort);
@@ -176,10 +172,8 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
 
     // IPv6 is refreshed in the background and cached (5 min TTL) — never blocks the health poll.
     // A value older than the stale window is hidden so a broken lookup cannot show an address forever.
-    const cachedIpv6 = ipv6Cache.value && now() - ipv6Cache.fetchedAt <= IPV6_STALE_MS
-      ? ipv6Cache.value
-      : null;
-    const publicIpv6 = cachedIpv6 ? { ok: true, data: cachedIpv6 } : { ok: false, error: 'Not available' };
+    const ipv6Payload = peekStaleIpv6();
+    const publicIpv6 = ipv6Payload ? { ok: true, data: { ipv6: ipv6Payload.ipv6 } } : { ok: false, error: 'Not available' };
 
     // The API reports every AirVPN session on the account. Match this instance's tunnel by
     // exit IP; a session from another device stays in airVpnSessions and never claims to be local.
@@ -292,7 +286,9 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
         return data;
       })
       .catch(err => {
-        healthCache.delete(instance.id);
+        // Identity check: a late-failing batch invalidated earlier must not delete
+        // the newer pending entry a later poll stored under the same id.
+        if (healthCache.get(instance.id)?.pending === pending) healthCache.delete(instance.id);
         throw err;
       });
     healthCache.set(instance.id, { at: now(), pending });
@@ -304,7 +300,7 @@ function createHealthService({ fetchGluetun, fetchImpl = (...args) => fetch(...a
     healthGeneration.set(instanceId, (healthGeneration.get(instanceId) || 0) + 1);
   }
 
-  return { getHealth, fetchInstanceHealth, fetchPublicIpv6, airVpnFetch, invalidate };
+  return { getHealth, fetchPublicIpv6, invalidate };
 }
 
 module.exports = { createHealthService, sanitizeVpnSettings };

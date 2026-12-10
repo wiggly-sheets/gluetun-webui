@@ -1,19 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 
-// Scrub config env before importing the server: its import-time validation can process.exit.
-for (const key of [
-  'WEBUI_USER', 'WEBUI_PASSWORD', 'TRUST_PROXY', 'SPEEDTEST_ENABLED', 'ALLOWED_HOSTS',
-  'GLUETUN_CONTROL_URL', 'GLUETUN_NAME', 'GLUETUN_API_KEY', 'GLUETUN_USER', 'GLUETUN_PASSWORD',
-  'GLUETUN_IP_DISPLAY_MODE', 'AIRVPN_API_KEY', 'FORWARDED_PORT', 'DEFAULT_POLL_INTERVAL',
-]) delete process.env[key];
-for (let i = 1; i <= 20; i++) {
-  for (const field of ['URL', 'NAME', 'API_KEY', 'USER', 'PASSWORD', 'IP_DISPLAY_MODE', 'AIRVPN_API_KEY', 'FORWARDED_PORT']) {
-    delete process.env[`GLUETUN_${i}_${field}`];
-  }
-}
-
-const { parseSpeedtestOutput } = require('../src/server.js');
+const { parseSpeedtestOutput, registerSpeedtestRoutes } = require('../src/speedtest.js');
 
 test('parseSpeedtestOutput returns the last result line and ignores non-JSON lines', () => {
   const stdout = [
@@ -31,4 +19,18 @@ test('parseSpeedtestOutput returns the last result line and ignores non-JSON lin
 
 test('parseSpeedtestOutput throws when no result line exists', () => {
   assert.throws(() => parseSpeedtestOutput('not json\n{"type":"start"}\n'), /No result received/);
+});
+
+test('status route is registered with the feature off, the rest only when on', () => {
+  const routesFor = (enabled) => {
+    const seen = [];
+    registerSpeedtestRoutes({ get: p => seen.push(`GET ${p}`), post: p => seen.push(`POST ${p}`) }, { enabled, limiter: () => {} });
+    return seen;
+  };
+  assert.deepStrictEqual(routesFor(false), ['GET /api/speedtest/status']);
+  assert.deepStrictEqual(routesFor(true), [
+    'GET /api/speedtest/status',
+    'POST /api/speedtest',
+    'GET /api/speedtest/history',
+  ]);
 });

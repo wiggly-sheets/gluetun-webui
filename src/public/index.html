@@ -68,6 +68,14 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="app.js?v=4"></script>
+  <!-- Classic scripts (not modules): they share one global scope and run in this order. -->
+  <script src="util.js?v=5"></script>
+  <script src="charts.js?v=5"></script>
+  <script src="cards.js?v=5"></script>
+  <script src="servers.js?v=5"></script>
+  <script src="panel.js?v=5"></script>
+  <script src="speedtest.js?v=5"></script>
+  <script src="layout.js?v=5"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

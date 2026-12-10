@@ -1,10 +1,9 @@
 // Plain-Node checks (no framework). Run: node src/provider-integrations.test.js
-// Exercises the exported __test SRP internals and the provider adapter mappings offline —
+// Exercises the SRP helpers (./proton-srp) and the provider adapter mappings offline —
 // no live credentials or network access needed.
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
-const { __test } = require('./provider-integrations');
-const { expandHash, bigIntFromLE, bigIntToLE, modExp, protonHashPassword, protonGenerateProofs } = __test;
+const { expandHash, bigIntFromLE, bigIntToLE, modExp, protonHashPassword, protonGenerateProofs } = require('./proton-srp');
 const SRP_BYTES = 256;
 
 // A real account number would make the mullvad card check POST to the live API.
@@ -92,4 +91,246 @@ for (const [key, entry, candidate, expectedCard] of adapterCases) {
   assert.equal(adapter.buildCard([entry], null), null, `${key} has no card without a match`);
 }
 
-console.log('PASS');
+;(async () => {
+  // --- 6. Authenticated fetchJson: second list call is served from cache (hashed headers key) ---
+  // Mock the global fetch timedFetch delegates to; route by URL, count cluster-list calls.
+  const originalFetch = globalThis.fetch;
+  process.env.SURFSHARK_USER = 'u';
+  process.env.SURFSHARK_PASSWORD = 'p';
+  let clusterCalls = 0;
+  globalThis.fetch = async url => {
+    let payload;
+    if (url.includes('/v1/auth/login')) {
+      payload = { token: 'test-token' };
+    } else if (url.includes('/v1/payment/subscriptions/current')) {
+      payload = { expiresAt: '2030-01-01T00:00:00Z' };
+    } else if (url.includes('/v4/server/clusters/generic')) {
+      clusterCalls++;
+      payload = [{ connectionName: 'nl-1', country: 'Netherlands', location: 'Amsterdam', region: 'eu', load: 10 }];
+    } else {
+      throw new Error(`unexpected ${url}`);
+    }
+    return { ok: true, status: 200, headers: {}, json: async () => payload };
+  };
+  try {
+    const adapter = providerIntegrations.surfshark;
+    const list = await adapter.fetchServerList();
+    assert.deepEqual(plain(list), [{ hostname: 'nl-1', country: 'Netherlands', city: 'Amsterdam', region: 'eu', load: 10 }], 'surfshark list mapped');
+    await adapter.fetchServerList();
+    assert.equal(clusterCalls, 1, 'authenticated list served from cache on second call');
+    // Let the fire-and-forget subscription prime settle while the mock is still installed.
+    await new Promise(resolve => setImmediate(resolve));
+    // Fresh primed subscription unwraps to the expiry row.
+    const matched = list[0];
+    assert.deepEqual(
+      plain(adapter.buildCard(list, matched)),
+      {
+        provider: 'surfshark',
+        serverName: 'nl-1',
+        location: 'Netherlands, Amsterdam',
+        load: 10,
+        extra: [{ label: 'Subscription expires', value: '2030-01-01' }],
+      },
+      'surfshark expiry row from primed subscription'
+    );
+    // Past twice the 12h subscription TTL the last-known row is hidden.
+    const realNow = Date.now;
+    Date.now = () => realNow() + 25 * 60 * 60 * 1000;
+    try {
+      assert.equal(
+        plain(adapter.buildCard(list, matched)).extra,
+        undefined,
+        'surfshark expiry row hidden past 2x subscription TTL'
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.SURFSHARK_USER;
+    delete process.env.SURFSHARK_PASSWORD;
+  }
+  // --- 7. Mullvad account prime: fresh expiry row shows, past 2x 1h TTL it hides ---
+  process.env.MULLVAD_ACCOUNT_NUMBER = 'test-account';
+  globalThis.fetch = async url => {
+    let payload;
+    if (url.includes('/auth/v1/token')) {
+      payload = { access_token: 'test-token' };
+    } else if (url.includes('/accounts/v1/accounts/me')) {
+      payload = { expires: '2030-01-01T00:00:00.000Z' };
+    } else if (url.includes('/app/v1/relays')) {
+      payload = {
+        locations: { 'nl-ams': { country: 'Netherlands', city: 'Amsterdam' } },
+        openvpn: { relays: [{ hostname: 'nl-ams-wg-001', owned: true, location: 'nl-ams', active: true }] },
+        wireguard: { relays: [] },
+        bridge: { relays: [] },
+      };
+    } else {
+      throw new Error(`unexpected ${url}`);
+    }
+    return { ok: true, status: 200, headers: {}, json: async () => payload };
+  };
+  try {
+    const adapter = providerIntegrations.mullvad;
+    const list = await adapter.fetchServerList();
+    assert.equal(list[0].hostname, 'nl-ams-wg-001', 'mullvad relay mapped');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(
+      plain(adapter.buildCard(list, list[0])),
+      {
+        provider: 'mullvad',
+        serverName: 'nl-ams-wg-001',
+        location: 'Netherlands, Amsterdam',
+        extra: [
+          { label: 'Owned', value: 'Yes' },
+          { label: 'Account expires', value: '2030-01-01' },
+        ],
+      },
+      'mullvad expiry row from primed account'
+    );
+    const realNow = Date.now;
+    Date.now = () => realNow() + 3 * 60 * 60 * 1000;
+    try {
+      assert.deepEqual(
+        plain(adapter.buildCard(list, list[0])).extra,
+        [{ label: 'Owned', value: 'Yes' }],
+        'mullvad expiry row hidden past 2x account TTL'
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.MULLVAD_ACCOUNT_NUMBER;
+  }
+
+  // Fresh Surfshark adapters per scenario (fresh token/list/subscription caches)
+  // without new exports: busting only this module re-runs its top level.
+  const freshSurfshark = () => {
+    const resolved = require.resolve('./provider-integrations');
+    delete require.cache[resolved];
+    return require('./provider-integrations').providerIntegrations.surfshark;
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const clusterPayload = [{ connectionName: 'nl-1', country: 'Netherlands', location: 'Amsterdam', region: 'eu', load: 10 }];
+
+  // --- 8. Login 401 (fromLogin): no subscription prime, no second login in the negative window ---
+  process.env.SURFSHARK_USER = 'u';
+  process.env.SURFSHARK_PASSWORD = 'p';
+  let loginCalls = 0;
+  let subCalls = 0;
+  let listCalls = 0;
+  globalThis.fetch = async url => {
+    if (url.includes('/v1/auth/login')) {
+      loginCalls++;
+      return { ok: false, status: 401, headers: {}, json: async () => ({}) };
+    }
+    if (url.includes('/v1/payment/subscriptions/current')) {
+      subCalls++;
+      return { ok: true, status: 200, headers: {}, json: async () => ({ expiresAt: '2030-01-01T00:00:00Z' }) };
+    }
+    if (url.includes('/v4/server/clusters/generic')) {
+      listCalls++;
+      return { ok: true, status: 200, headers: {}, json: async () => clusterPayload };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  try {
+    const adapter = freshSurfshark();
+    assert.equal(await adapter.fetchServerList(), null, 'login 401 returns null');
+    assert.equal(await adapter.fetchServerList(), null, 'second call still inside the negative window');
+    assert.equal(loginCalls, 1, 'fromLogin 401 does not re-login inside the negative window');
+    assert.equal(subCalls, 0, 'no subscription prime when login fails');
+    assert.equal(listCalls, 0, 'no list fetch when login fails');
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.SURFSHARK_USER;
+    delete process.env.SURFSHARK_PASSWORD;
+  }
+
+  // --- 9. Untagged list 401 evicts the cached token: next call logs in again ---
+  process.env.SURFSHARK_USER = 'u';
+  process.env.SURFSHARK_PASSWORD = 'p';
+  loginCalls = 0;
+  listCalls = 0;
+  let listStatus = 401;
+  globalThis.fetch = async url => {
+    if (url.includes('/v1/auth/login')) {
+      loginCalls++;
+      return { ok: true, status: 200, headers: {}, json: async () => ({ token: 'test-token' }) };
+    }
+    if (url.includes('/v1/payment/subscriptions/current')) {
+      return { ok: true, status: 200, headers: {}, json: async () => ({ expiresAt: '2030-01-01T00:00:00Z' }) };
+    }
+    if (url.includes('/v4/server/clusters/generic')) {
+      listCalls++;
+      return listStatus === 200
+        ? { ok: true, status: 200, headers: {}, json: async () => clusterPayload }
+        : { ok: false, status: 401, headers: {}, json: async () => ({}) };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  try {
+    const adapter = freshSurfshark();
+    assert.equal(await adapter.fetchServerList(), null, 'untagged list 401 returns null');
+    await settle();
+    listStatus = 200;
+    const list = await adapter.fetchServerList();
+    assert.equal(loginCalls, 2, 'untagged 401 evicted the token: fresh login on the next call');
+    assert.equal(listCalls, 2);
+    assert.deepEqual(plain(list), [{ hostname: 'nl-1', country: 'Netherlands', city: 'Amsterdam', region: 'eu', load: 10 }], 'list mapped after re-login');
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.SURFSHARK_USER;
+    delete process.env.SURFSHARK_PASSWORD;
+  }
+
+  // --- 10. fetchJson key separation: a rotated token fetches again, the same token hits cache ---
+  // The token rotates when the primed subscription fetch fails 401 (revoked token):
+  // guardedCall evicts it, so the next call logs in and gets the second token.
+  process.env.SURFSHARK_USER = 'u';
+  process.env.SURFSHARK_PASSWORD = 'p';
+  loginCalls = 0;
+  listCalls = 0;
+  subCalls = 0;
+  const tokens = ['tok-a', 'tok-b'];
+  let releaseSub;
+  const subGate = new Promise(resolve => { releaseSub = resolve; });
+  globalThis.fetch = async url => {
+    if (url.includes('/v1/auth/login')) {
+      loginCalls++;
+      return { ok: true, status: 200, headers: {}, json: async () => ({ token: tokens[loginCalls - 1] || 'tok-b' }) };
+    }
+    if (url.includes('/v1/payment/subscriptions/current')) {
+      subCalls++;
+      await subGate;
+      return { ok: false, status: 401, headers: {}, json: async () => ({}) };
+    }
+    if (url.includes('/v4/server/clusters/generic')) {
+      listCalls++;
+      return { ok: true, status: 200, headers: {}, json: async () => clusterPayload };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  try {
+    const adapter = freshSurfshark();
+    const first = await adapter.fetchServerList();
+    assert.ok(first, 'first list fetched with tok-a');
+    assert.equal(listCalls, 1);
+    releaseSub();
+    await settle();
+    assert.equal(subCalls, 1, 'subscription prime fired once with a token');
+    const second = await adapter.fetchServerList();
+    assert.ok(second, 'second list fetched with tok-b');
+    assert.equal(loginCalls, 2, 'revoked tok-a evicted: fresh login');
+    assert.equal(listCalls, 2, 'different Authorization fetches again instead of serving tok-a cache');
+    await adapter.fetchServerList();
+    assert.equal(listCalls, 2, 'same Authorization served from cache');
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.SURFSHARK_USER;
+    delete process.env.SURFSHARK_PASSWORD;
+  }
+
+  console.log('PASS');
+})();

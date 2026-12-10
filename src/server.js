@@ -3,10 +3,11 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { providerIntegrations } = require('./provider-integrations');
-const { createHealthService, sanitizeVpnSettings } = require('./health');
+const { createHealthService } = require('./health');
 const { createCache } = require('./cache');
-const { loadSettings, parseInstances } = require('./settings');
+const { loadSettings, redactUrl } = require('./settings');
+const { timedFetch } = require('./timed-fetch');
+const { registerSpeedtestRoutes } = require('./speedtest');
 
 const SPEEDTEST_ENABLED = process.env.SPEEDTEST_ENABLED === 'true';
 const INDEX_TEMPLATE = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
@@ -19,7 +20,17 @@ const PORT = process.env.PORT || 3000;
 const LATENCY_CHART = process.env.LATENCY_CHART !== 'false';
 const LATENCY_CHART_RENDERER = process.env.LATENCY_CHART_RENDERER === 'plotly' ? 'plotly' : 'svg';
 
-const settings = loadSettings();
+// Settings errors are fatal: report them and stop before the server binds a port.
+function loadSettingsOrExit() {
+  try {
+    return loadSettings();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+}
+
+const settings = loadSettingsOrExit();
 const instances = settings.instances;
 const instanceMap = new Map(instances.map(inst => [inst.id, inst]));
 
@@ -105,6 +116,7 @@ function resolveInstance(id) {
   return instanceMap.get(id) || null;
 }
 
+// --- Rate limiters (all definitions here; each is applied where its route is declared) ---
 // General read rate limiter (covers all /api/* GET routes)
 const readLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -131,6 +143,23 @@ const uiLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: 'Too many requests for the web UI, please try again later.',
+});
+
+// VPN start/stop and the speed test (both trigger expensive upstream work)
+const vpnActionLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Too many requests, please try again later.' },
+});
+
+const loginLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Too many requests, please try again later.' },
 });
 
 // Auth must run before the /api/ rate limiters and routes
@@ -202,30 +231,22 @@ app.use(uiLimiter, express.static(path.join(__dirname, 'public'), {
 
 async function gluetunFetch(instance, endpoint, method = 'GET', body = null) {
   const url = `${instance.url}${endpoint}`;
-  const controller = new AbortController();
-  const ms = method === 'PUT' ? 60000 : 5000;
-  const timeoutId = setTimeout(() => controller.abort(), ms);
-  const opts = {
+  const res = await timedFetch(url, {
     method,
-    signal: controller.signal,
+    timeoutMs: method === 'PUT' ? 60000 : 5000,
     redirect: 'error',
     headers: {
       ...(body !== null ? { 'Content-Type': 'application/json' } : {}),
       ...buildAuthHeadersFor(instance),
     },
-  };
-  if (body !== null) opts.body = JSON.stringify(body);
-  try {
-    const res = await fetch(url, opts);
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Gluetun returned ${res.status}${text ? ': ' + text.slice(0, 200).trim() : ''}`);
-    }
-    const text = await res.text();
-    try { return JSON.parse(text); } catch { return text; }
-  } finally {
-    clearTimeout(timeoutId);
+    ...(body !== null ? { body: JSON.stringify(body) } : {}),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Gluetun returned ${res.status}${text ? ': ' + text.slice(0, 200).trim() : ''}`);
   }
+  const text = await res.text();
+  try { return JSON.parse(text); } catch { return text; }
 }
 
 const healthService = createHealthService({ fetchGluetun: gluetunFetch });
@@ -242,27 +263,26 @@ app.get('/api/instances', (req, res) => {
   ));
 });
 
-// --- Per-instance health endpoint ---
-app.get('/api/:instanceId/health', async (req, res) => {
-  const instance = resolveInstance(req.params.instanceId);
-  if (!instance) return res.status(400).json({ ok: false, error: 'Unknown instance ID' });
+async function sendHealth(instance, res) {
   const health = await healthService.getHealth(instance);
   // Return 503 if all upstream checks failed (service completely unreachable)
   if (health.allFailed) {
     return res.status(503).json({ ok: false, error: 'Service unavailable', ...health });
   }
   res.json({ ok: true, ...health });
+}
+
+// --- Per-instance health endpoint ---
+app.get('/api/:instanceId/health', async (req, res) => {
+  const instance = resolveInstance(req.params.instanceId);
+  if (!instance) return res.status(400).json({ ok: false, error: 'Unknown instance ID' });
+  await sendHealth(instance, res);
 });
 
+// Legacy routes target instances[0]: parseInstances pushes in ascending GLUETUN_N
+// order (legacy fallback is id '1'), so [0] is '1' when set, else first configured.
 // --- Legacy aggregate health (instance 1) ---
-app.get('/api/health', async (req, res) => {
-  const health = await healthService.getHealth(instances[0]);
-  // Return 503 if all upstream checks failed (service completely unreachable)
-  if (health.allFailed) {
-    return res.status(503).json({ ok: false, error: 'Service unavailable', ...health });
-  }
-  res.json({ ok: true, ...health });
-});
+app.get('/api/health', (req, res) => sendHealth(instances[0], res));
 
 // --- Legacy instance-1 proxy endpoints (kept for parity with the upstream API) ---
 function legacyProxy(endpoint) {
@@ -316,38 +336,25 @@ app.get('/api/:instanceId/servers', async (req, res) => {
   if (!/^[a-z0-9 _-]+$/.test(provider)) return res.status(400).json({ ok: false, error: 'Invalid provider' });
   try {
     const servers = await serversCache.get(provider, async () => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
-      try {
-        const upstream = await fetch(
-          `https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/${encodeURIComponent(provider)}.json`,
-          { signal: controller.signal, redirect: 'error' }
-        );
-        if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
-        const data = await upstream.json();
-        if (!Array.isArray(data.servers)) throw new Error('Malformed server list');
-        // Gluetun server lists use `hostname`; the UI expects `server_name`.
-        return data.servers.map(s => ({
-          server_name: s.server_name ?? s.hostname ?? s.name,
-          country: s.country,
-          vpn: s.vpn,
-        })).filter(s => s.server_name);
-      } finally {
-        clearTimeout(timeoutId);
-      }
+      const upstream = await timedFetch(
+        `https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/${encodeURIComponent(provider)}.json`,
+        { timeoutMs: 10000, redirect: 'error' }
+      );
+      if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
+      const data = await upstream.json();
+      if (!Array.isArray(data.servers)) throw new Error('Malformed server list');
+      // Gluetun server lists use `hostname`; the UI expects `server_name`.
+      return data.servers.map(s => ({
+        server_name: s.server_name ?? s.hostname ?? s.name,
+        country: s.country,
+        vpn: s.vpn,
+      })).filter(s => s.server_name);
     });
     res.json({ ok: true, data: servers });
   } catch (err) {
     console.error('[servers]', err.message);
     res.status(502).json({ ok: false, error: 'Could not fetch server list' });
   }
-});
-const vpnActionLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { ok: false, error: 'Too many requests, please try again later.' },
 });
 
 async function sendVpnAction(instance, action, res) {
@@ -387,14 +394,6 @@ app.use('/vendor/plotly', uiLimiter, express.static(path.join(__dirname, '..', '
 
 // --- Web UI authentication routes ---
 
-const loginLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { ok: false, error: 'Too many requests, please try again later.' },
-});
-
 app.post('/api/login', loginLimiter, async (req, res) => {
   if (!authEnabled) return res.status(404).json({ ok: false, error: 'Not found' });
   const { username, password } = req.body || {};
@@ -426,95 +425,8 @@ app.get('/api/healthz', (req, res) => {
   res.json({ ok: true });
 });
 
-// --- Speed test (optional, gated by SPEEDTEST_ENABLED) ---
-const SPEEDTEST_HISTORY_FILE = process.env.SPEEDTEST_HISTORY_FILE
-  || path.join(fs.existsSync('/data') ? '/data' : path.join(__dirname, '..'), 'speedtest-history.json');
-
-function parseSpeedtestOutput(stdout) {
-  let result;
-  for (const line of stdout.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const obj = JSON.parse(line);
-      if (obj.type === 'result') result = obj;
-    } catch (_) {}
-  }
-  if (!result) throw new Error('No result received from speedtest');
-  return result;
-}
-
-app.get('/api/speedtest/status', (req, res) => {
-  res.json({ enabled: SPEEDTEST_ENABLED });
-});
-
-if (SPEEDTEST_ENABLED) {
-  const { execFile } = require('child_process');
-  const { promisify } = require('util');
-  const execFileAsync = promisify(execFile);
-
-  const speedtestHistory = [];
-  const SPEEDTEST_MAX_HISTORY = 20;
-  const SPEEDTEST_BIN = process.env.SPEEDTEST_BIN || '/usr/local/bin/speedtest';
-
-  let running = false;
-
-  // Load persisted history (best-effort; fall back to empty on any error)
-  try {
-    const parsed = JSON.parse(fs.readFileSync(SPEEDTEST_HISTORY_FILE, 'utf8'));
-    if (!Array.isArray(parsed)) throw new Error('history file is not an array');
-    const valid = parsed.filter(e =>
-      e && typeof e.timestamp === 'string' && typeof e.download === 'number' && typeof e.upload === 'number' && typeof e.ping === 'number'
-    );
-    speedtestHistory.push(...valid.slice(-SPEEDTEST_MAX_HISTORY));
-  } catch (err) {
-    if (err.code !== 'ENOENT') console.warn(`[speedtest] failed to load history: ${err.message}`);
-  }
-
-  app.post('/api/speedtest', vpnActionLimiter, async (req, res) => {
-    if (running) return res.status(409).json({ ok: false, error: 'Speed test already in progress' });
-    running = true;
-    try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const { stdout } = await execFileAsync(SPEEDTEST_BIN, ['--accept-license', '--accept-gdpr', '-f', 'json', '-P', '8'], {
-            timeout: 60000,
-            maxBuffer: 1024 * 1024,
-          });
-          const result = parseSpeedtestOutput(stdout);
-          const entry = {
-            timestamp: new Date().toISOString(),
-            download: result.download.bandwidth,
-            upload: result.upload.bandwidth,
-            ping: result.ping.latency,
-            server: result.server.name,
-            isp: result.isp,
-          };
-          speedtestHistory.push(entry);
-          if (speedtestHistory.length > SPEEDTEST_MAX_HISTORY) speedtestHistory.shift();
-          try {
-            fs.writeFileSync(`${SPEEDTEST_HISTORY_FILE}.tmp`, JSON.stringify(speedtestHistory));
-            fs.renameSync(`${SPEEDTEST_HISTORY_FILE}.tmp`, SPEEDTEST_HISTORY_FILE);
-          } catch (err) {
-            console.error('[speedtest] failed to save history:', err.message);
-          }
-          return res.json({ ok: true, ...entry });
-        } catch (err) {
-          console.error(`[speedtest] attempt ${attempt + 1}:`, err.message);
-          if (err.killed || res.destroyed) break;          if (attempt === 0) await new Promise(r => setTimeout(r, 2000));
-        }
-      }
-      if (!res.destroyed && !res.headersSent) {
-        res.status(500).json({ ok: false, error: 'Speed test failed' });
-      }
-    } finally {
-      running = false;
-    }
-  });
-
-  app.get('/api/speedtest/history', (req, res) => {
-    res.json({ ok: true, results: speedtestHistory });
-  });
-}
+// --- Speed test (optional, gated by SPEEDTEST_ENABLED; /status stays reachable either way) ---
+registerSpeedtestRoutes(app, { enabled: SPEEDTEST_ENABLED, limiter: vpnActionLimiter });
 
 // 404 for undefined /api/* routes – must come before SPA catch-all
 app.use('/api/', (req, res) => res.status(404).json({ ok: false, error: 'Not found' }));
@@ -541,7 +453,6 @@ app.use((err, req, res, next) => {
 if (require.main === module) {
   const server = app.listen(PORT, () => {
     console.log(`Gluetun Web UI running on port ${PORT}`);
-    const redactUrl = (u) => { try { const x = new URL(u); return `${x.protocol}//${x.host}`; } catch (_) { return '[invalid url]'; } };
     instances.forEach(inst => console.log(`  [${inst.id}] ${inst.name} → ${redactUrl(inst.url)}`));
   });
 
@@ -554,4 +465,4 @@ if (require.main === module) {
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
-module.exports = { app, parseInstances, gluetunFetch, parseSpeedtestOutput, sanitizeVpnSettings };
+module.exports = { app };
